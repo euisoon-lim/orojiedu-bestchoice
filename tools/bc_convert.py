@@ -93,7 +93,7 @@ def convert(path):
         is_overview = 'BESTCHOICE' in norm(joined) and (any(s.shape_type == MSO_SHAPE_TYPE.GROUP for s in shapes) or bc_flat)
         if is_overview and not any(s.shape_type == MSO_SHAPE_TYPE.GROUP for s in shapes):
             # 그룹이 풀린 개요 슬라이드: 좌표로 (카테고리, 상품) 복원
-            pairs = bc_flat.flat_overview(flat, prs)
+            pairs = bc_flat.flat_overview(flat, prs) or bc_flat.flat_overview_lines(flat, prs)
             if pairs:
                 sec_name = next((tt.strip() for tt in texts if tt.strip() in ('생명보험', '손해보험', '제3보험')), '')
                 if not sec_name:
@@ -211,7 +211,9 @@ def convert(path):
             if tbl_shape is not None:
                 cat['table'] = table_to_grid(tbl_shape.table)
             elif bc_flat:
-                g = bc_flat.flat_table(flat, prs)
+                # 배경 사각형 없이 글자 상자만 있으면(격자선이 그림) 글자 좌표 방식 우선
+                text_only = not any(s.shape_type != MSO_SHAPE_TYPE.PICTURE and not text(s) and s.width > prs.slide_width * 0.03 and s.height > prs.slide_height * 0.02 for s in flat)
+                g = (bc_flat.flat_table_text(flat, prs, title) or bc_flat.flat_table(flat, prs)) if text_only else (bc_flat.flat_table(flat, prs) or bc_flat.flat_table_text(flat, prs, title))
                 if g:
                     tb = g.pop('bounds'); cat['table'] = g
                     print(f'[안내] slide {sidx}: 평탄화 표 복원 {g["cols"]}열 × {len(g["rows"])}행', file=sys.stderr)

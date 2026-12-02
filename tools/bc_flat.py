@@ -184,3 +184,269 @@ def flat_reason(flat, prs):
         key = min(labels, key=lambda l: abs(l[0] - cy))[1]
         detail.setdefault(key, []).extend(re.sub(r'\s+', ' ', p) for p in _paras(s))
     return detail
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2026-12: 격자선이 배경 그림에 있고 글자 상자만 떠 있는 '텍스트 전용' 평탄화 대응
+def _text_items(flat, prs, y_min=10.0, y_max=92.0):
+    W, H = prs.slide_width, prs.slide_height
+    out = []
+    for s in flat:
+        if s.shape_type == MSO_SHAPE_TYPE.PICTURE: continue
+        t = _txt(s)
+        if not t: continue
+        x0, y0, x1, y1 = _box(s, W, H)
+        if y0 < y_min or y0 > y_max: continue
+        if re.fullmatch(r'\d{1,2}', t): continue           # 페이지 번호
+        out.append({'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1, 'cx': (x0 + x1) / 2, 'cy': (y0 + y1) / 2, 't': t})
+    return out
+
+def _rows_by_gap(items, gap=1.5):
+    """세로 간격으로 논리 행 묶기: 위 행의 바닥과 1.5% 이상 떨어지면 새 행"""
+    rows = []
+    for it in sorted(items, key=lambda i: i['y0']):
+        if rows and it['y0'] - rows[-1]['bottom'] <= gap:
+            rows[-1]['items'].append(it); rows[-1]['bottom'] = max(rows[-1]['bottom'], it['y1'])
+        else:
+            rows.append({'items': [it], 'bottom': it['y1']})
+    return [r['items'] for r in rows]
+
+def _gap_clusters(vals, gap):
+    vals=sorted(vals); out=[]
+    for v in vals:
+        if out and v-out[-1][-1] <= gap: out[-1].append(v)
+        else: out.append([v])
+    return out
+
+def _merge_stack(boxes, gap=0.7):
+    """같은 열에서 세로로 바로 붙은 라벨 줄(예: 재가/시설 + (1-5등급)) 합치기"""
+    out = []
+    for b in sorted(boxes, key=lambda b: b['y0']):
+        m = next((g for g in out if 0 <= b['y0'] - g['y1'] <= gap and min(b['x1'], g['x1']) - max(b['x0'], g['x0']) > 0), None)
+        if m: m['y1'] = b['y1']; m['t'] += '\n' + b['t']; m['x0'] = min(m['x0'], b['x0']); m['x1'] = max(m['x1'], b['x1'])
+        else: out.append(dict(b))
+    for g in out: g['cy'] = (g['y0'] + g['y1']) / 2; g['cx'] = (g['x0'] + g['x1']) / 2
+    return out
+
+def _real_cols(boxes, gap=3.0, min_n=2):
+    """중심 x 군집 중, 같은 행(cy 차 1.2 이내)에 다른 군집 상자와 함께 나오는 군집만 '실제 열'로 인정"""
+    cl = [c for c in _gap_clusters([b['cx'] for b in boxes], gap) if len(c) >= min_n]
+    cents = [sum(c) / len(c) for c in cl]
+    if len(cents) <= 1: return cents
+    def k_of(b): return min(range(len(cents)), key=lambda k: abs(cents[k] - b['cx']))
+    real = set()
+    for a in boxes:
+        for b in boxes:
+            if a is not b and abs(a['cy'] - b['cy']) < 1.2:
+                ka, kb = k_of(a), k_of(b)
+                if ka != kb and abs(cents[ka] - a['cx']) < 2.5 and abs(cents[kb] - b['cx']) < 2.5: real.update((ka, kb))
+    return [c for k, c in enumerate(cents) if k in real] or [sum(cents) / len(cents)]
+
+def flat_table_text(flat, prs, title='', _force_lcols=None):
+    """글자 상자만 있는 표(격자선은 배경 그림) 복원.
+    행 = 라벨 앵커(안쪽 라벨열 상자 / 열 전체에 걸친 라벨), 바깥 라벨은 앵커 묶음에 rowspan(DP 분할),
+    열 = 라벨 실제 열 + 보험사별 실제 보조열(같은 행에 함께 나오는 군집만)."""
+    items = [i for i in _text_items(flat, prs) if i['t'] != title and i['y0'] > 8]
+    if len(items) < 8: return None
+    g0 = next((i for i in items if _norm(i['t']) == '구분'), None)
+    if g0 is None: return None
+    hdr = sorted([i for i in items if abs(i['y0'] - g0['y0']) <= 1.0], key=lambda i: i['x0'])
+    ins = [i for i in hdr if i is not g0 and i['x0'] > g0['x1']]
+    if len(ins) < 2: return None
+    top = min(i['y0'] for i in hdr)
+    body = [i for i in items if i['y0'] > top + 0.5 and i not in hdr]
+    centers = [g0['cx']] + [i['cx'] for i in ins]
+    bnd = [(centers[k] + centers[k + 1]) / 2 for k in range(len(centers) - 1)] + [101.0]
+    lab_end = bnd[0]
+    labs = _merge_stack([b for b in body if b['cx'] < lab_end])
+    vals = [b for b in body if b['cx'] >= lab_end]
+    lcols = _force_lcols or (_real_cols(labs) if labs else [g0['cx']])
+    L = len(lcols)
+    def lab_col(b):
+        k = min(range(L), key=lambda k: abs(lcols[k] - b['cx']))
+        return k if (L == 1 or abs(lcols[k] - b['cx']) < 2.5) else None   # None = 라벨열 전체에 걸침
+    # 보험사별 보조열
+    vcols = []   # (center, ins_idx)
+    for k in range(len(ins)):
+        bx = [b for b in vals if bnd[k] <= b['cx'] < bnd[k + 1]]
+        cs = _real_cols(bx, gap=3.0, min_n=3) if bx else []
+        if len(cs) < 2: cs = [ins[k]['cx']]
+        vcols += [(c, k) for c in cs]
+    ncol = L + len(vcols)
+    def val_span(b):
+        k = next(kk for kk in range(len(ins)) if bnd[kk] <= b['cx'] < bnd[kk + 1])
+        sub = [L + j for j, (c, ii) in enumerate(vcols) if ii == k]
+        if len(sub) == 1: return sub[0], sub[0]
+        near = min(sub, key=lambda j: abs(vcols[j - L][0] - b['cx']))
+        return (near, near) if abs(vcols[near - L][0] - b['cx']) < 2.5 else (sub[0], sub[-1])
+    # 앵커(행): 안쪽 라벨열 상자 + 걸침 라벨. 바깥 라벨은 따로
+    inner = L - 1
+    anchors, outers = [], []
+    for g in labs:
+        c = lab_col(g)
+        if c is None: anchors.append({'cy': g['cy'], 'y0': g['y0'], 'y1': g['y1'], 'lab': g, 'span': True})
+        elif c == inner: anchors.append({'cy': g['cy'], 'y0': g['y0'], 'y1': g['y1'], 'lab': g, 'span': False})
+        else: outers.append((c, g))
+    # 값 행 중 어느 앵커와도 멀고(>2.0) 보험사 전부를 덮는 줄 → 라벨 없는 행(고아 행)
+    def full_line(cy):
+        line = [b for b in vals if abs(b['cy'] - cy) <= 0.8]
+        return len({next(kk for kk in range(len(ins)) if bnd[kk] <= b['cx'] < bnd[kk + 1]) for b in line}) >= len(ins)
+    seen = set()
+    for b in sorted(vals, key=lambda b: b['cy']):
+        d = min((abs(a['cy'] - b['cy']) for a in anchors), default=99)
+        key = round(b['cy'] * 2) / 2
+        if d > 2.0 and full_line(b['cy']) and not any(abs(key - s) <= 0.8 for s in seen):
+            seen.add(key); anchors.append({'cy': b['cy'], 'y0': b['y0'], 'y1': b['y1'], 'lab': None, 'span': False})
+    anchors.sort(key=lambda a: a['cy'])
+    if not anchors: return None
+    # 값 상자 → 가장 가까운 앵커
+    for a in anchors: a['cells'] = {}
+    for b in sorted(vals, key=lambda b: (b['y0'], b['x0'])):
+        a = min(anchors, key=lambda a: abs(a['cy'] - b['cy']))
+        c0, c1 = val_span(b)
+        k = next((kk for kk in a['cells'] if kk[0] <= c0 and c1 <= kk[1]), None) or (c0, c1)
+        a['cells'].setdefault(k, []).append(b['t'])
+    # 빈 걸침 라벨 앵커(예: 상품명)는 인접 고아 행들에 rowspan 으로 붙임
+    rows_lab = {}   # anchor idx -> (text, span_cols, rowspan)
+    for i, a in enumerate(anchors):
+        if a['lab'] is not None: rows_lab[i] = [a['lab']['t'], a['span'], 1]
+    for i, a in enumerate(anchors):
+        if a['lab'] is not None and a['span'] and not a['cells']:
+            near = [j for j, b in enumerate(anchors) if b['lab'] is None and abs(b['cy'] - a['cy']) <= 3.0]
+            if near:
+                j0, j1 = min(near), max(near)
+                rows_lab.pop(i); rows_lab[j0] = [a['lab']['t'], True, sum(1 for q in range(j0, j1 + 1) if q != i)]
+                a['drop'] = True
+    keep = [i for i, a in enumerate(anchors) if not a.get('drop')]
+    remap = {old: new for new, old in enumerate(keep)}
+    anchors = [anchors[i] for i in keep]
+    rows_lab = {remap[i]: v for i, v in rows_lab.items() if i in remap}
+    # 바깥 라벨 → 안쪽 앵커 묶음(DP: 묶음 중심과 라벨 중심 차 최소, 걸침 앵커는 경계)
+    outer_span = {}   # (row, col) -> rowspan
+    if L > 1 and outers:
+        for c in range(L - 1):
+            labs_c = sorted([g for cc, g in outers if cc == c], key=lambda g: g['cy'])
+            segs, cur = [], []
+            for i, a in enumerate(anchors):
+                if a['span'] or a['lab'] is None: (segs.append(cur) if cur else None); cur = []
+                else: cur.append(i)
+            if cur: segs.append(cur)
+            for seg in segs:
+                ls = [g for g in labs_c if anchors[seg[0]]['y0'] - 3 <= g['cy'] <= anchors[seg[-1]]['y1'] + 3]
+                if not ls: continue
+                n, m = len(seg), len(ls)
+                INF = 1e9
+                # dp[j][i]: 앞의 j 라벨이 앵커 0..i-1 을 차지(앞쪽 앵커는 라벨 없이 건너뛸 수 없음 → 첫 라벨이 0부터)
+                import functools
+                @functools.lru_cache(None)
+                def f(j, i):
+                    if j == m: return (0, ()) if i == n else (INF, ())
+                    best = (INF, ())
+                    for e in range(i + 1, n - (m - j - 1) + 1):
+                        cys = [anchors[seg[q]]['cy'] for q in range(i, e)]
+                        cost = abs(sum(cys) / len(cys) - ls[j]['cy'])
+                        sub = f(j + 1, e)
+                        if cost + sub[0] < best[0]: best = (cost + sub[0], ((i, e),) + sub[1])
+                    return best
+                res = f(0, 0)[1]
+                for (i0, i1), g in zip(res, ls):
+                    outer_span[(seg[i0], c)] = (g['t'], i1 - i0)
+                    for q in range(i0 + 1, i1): outer_span[(seg[q], c)] = None
+    # 라벨열이 하나로 잡혔는데 '값이 하나도 없는 라벨 행'이 있고 그 라벨이 다른 라벨보다 왼쪽(2.5%↑)이면 → 바깥 라벨열로 재해석
+    if L == 1 and _force_lcols is None:
+        empt = [a for a in anchors if a['lab'] is not None and not a['span'] and not a['cells']]
+        others = [a['lab']['cx'] for a in anchors if a['lab'] is not None and a['cells']]
+        if empt and others:
+            med = sorted(others)[len(others) // 2]
+            outer = [a for a in empt if med - a['lab']['cx'] > 2.5]
+            if outer:
+                # 안쪽 열 = 바깥 라벨 높이 범위(±3%) 안에 있는 값 있는 라벨들의 중심
+                nb = [a['lab']['cx'] for e in outer for a in anchors
+                      if a['lab'] is not None and a['cells'] and e['y0'] - 3 <= a['cy'] <= e['y1'] + 3]
+                inner_cx = sorted(nb)[len(nb) // 2] if nb else med
+                return flat_table_text(flat, prs, title, _force_lcols=[sum(a['lab']['cx'] for a in outer) / len(outer), inner_cx])
+    # 행 조립
+    rows = [[{'t': g0['t'], 'c': 0, **({'w': L} if L > 1 else {})}] +
+            [dict({'t': i['t'], 'c': min(L + j for j, (_, ii) in enumerate(vcols) if ii == k)},
+                  **({'w': sum(1 for _, ii in vcols if ii == k)} if sum(1 for _, ii in vcols if ii == k) > 1 else {}))
+             for k, i in enumerate(ins)]]
+    occ = set()
+    for r, a in enumerate(anchors):
+        out = []
+        for c in range(L - 1):
+            v = outer_span.get((r, c), 'empty')
+            if v is None: continue
+            if v == 'empty':
+                if (r, c) not in occ: out.append({'t': '', 'c': c})
+                continue
+            text, h = v
+            d = {'t': text, 'c': c}
+            if h > 1: d['h'] = h
+            out.append(d)
+        lab = rows_lab.get(r)
+        if lab and (r, L - 1) not in occ:
+            text, span, h = lab
+            c0 = 0 if (span and L > 1) else L - 1
+            out = [d for d in out if d['c'] < c0]
+            d = {'t': text, 'c': c0}
+            if L - 1 - c0 > 0: d['w'] = L - c0
+            if h > 1:
+                d['h'] = h
+                for q in range(r + 1, r + h):
+                    for c in range(c0, L): occ.add((q, c))
+            out.append(d)
+        elif (r, L - 1) not in occ:
+            out.append({'t': '', 'c': L - 1})
+        out = [d for d in out if (r, d['c']) not in occ or d['c'] < L - 1 and outer_span.get((r, d['c'])) not in (None,)]
+        taken = set()
+        for (c0, c1), ts in sorted(a['cells'].items()):
+            if any(c in taken for c in range(c0, c1 + 1)): continue
+            taken.update(range(c0, c1 + 1))
+            d = {'t': '\n'.join(ts), 'c': c0}
+            if c1 > c0: d['w'] = c1 - c0 + 1
+            out.append(d)
+        for c in range(L, ncol):
+            if c not in taken: out.append({'t': '', 'c': c})
+        rows.append(sorted(out, key=lambda d: d['c']))
+    x0 = min(i['x0'] for i in body + hdr); x1 = max(i['x1'] for i in body + hdr); y1 = max(i['y1'] for i in body)
+    return {'cols': ncol, 'rows': rows, 'bounds': (x0, top, x1, y1)}
+
+def flat_overview_lines(flat, prs):
+    """개요 슬라이드(글자 상자만 있는 양식): '보험사 – 상품명' 줄을 세로 묶음으로 모으고, 묶음 높이 안에 있는 짧은 글자를 카테고리명으로."""
+    items = _text_items(flat, prs)
+    if not items: return []
+    # 같은 줄(top 차 0.8% 이내) 묶고, x 간격 8% 이상이면 별도 조각으로
+    lines = []
+    for it in sorted(items, key=lambda i: (i['y0'], i['x0'])):
+        if lines and abs(it['y0'] - lines[-1][0]['y0']) <= 0.8: lines[-1].append(it)
+        else: lines.append([it])
+    segs = []   # (x0, y0, y1, text)
+    for ln in lines:
+        ln.sort(key=lambda i: i['x0']); cur = [ln[0]]
+        for it in ln[1:]:
+            if it['x0'] - cur[-1]['x1'] > 4: segs.append(cur); cur = [it]
+            else: cur.append(it)
+        segs.append(cur)
+    prods, labels = [], []
+    for sg in segs:
+        text = ' '.join(i['t'] for i in sg).strip()
+        m = re.match(r'^(\S{2,14})\s*' + DASH + r'\s*(.{2,})$', text)
+        if m: prods.append({'x': sg[0]['x0'], 'y0': sg[0]['y0'], 'y1': max(i['y1'] for i in sg), 'ins': m.group(1), 'name': m.group(2).strip()})
+        elif len(text) <= 14 and not re.search(r'BEST|CHOICE|보험사|자료', text, re.I) and text not in ('생명보험', '손해보험', '제3보험'):
+            labels.append({'x': sg[0]['x0'], 'y0': sg[0]['y0'], 'y1': max(i['y1'] for i in sg), 't': text})
+    if not prods: return []
+    px = min(p['x'] for p in prods)
+    labels = [l for l in labels if l['x'] < px - 2]     # 상품 열보다 왼쪽에 있는 글자만 카테고리 후보
+    # 상품 줄을 세로 간격 6% 이상으로 묶음
+    groups = []
+    for p in sorted(prods, key=lambda p: p['y0']):
+        if groups and p['y0'] - groups[-1][-1]['y1'] <= 6: groups[-1].append(p)
+        else: groups.append([p])
+    out = []
+    for g in groups:
+        if max(p['x'] for p in g) - min(p['x'] for p in g) > 20: continue   # 2단 배치(가성비 상품 등)는 제외
+        gy0, gy1 = g[0]['y0'], g[-1]['y1']
+        cand = [l for l in labels if gy0 - 3 <= (l['y0'] + l['y1']) / 2 <= gy1 + 3]
+        if not cand: continue    # 라벨 없는 묶음(가성비 상품 등)은 제외
+        cat = re.sub(r'\s*/\s*', '/', ' '.join(l['t'] for l in sorted(cand, key=lambda l: l['y0']))).strip()
+        out.append((cat, [f"{p['ins']} – {p['name']}" for p in g]))
+    return out
